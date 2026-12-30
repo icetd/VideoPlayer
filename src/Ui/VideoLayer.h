@@ -26,35 +26,34 @@ private:
 	std::unique_ptr<VideoThread> m_VideoThread;
 	std::unique_ptr<Texture> m_Texture;
 	std::string m_url;
-	std::vector<std::vector<uint8_t>> m_dataBufferList;
-	std::vector<uint8_t> m_dataBuffer;
+	std::vector<VideoFrame> m_frameList;
+	VideoFrame m_lastFrame;
 	std::mutex mutex_data;
-	void OnRenderData(std::vector<uint8_t>&& data);
+	void OnRenderData(VideoFrame&& frame);
 	void OnRenderVideo();
 
     std::unique_ptr<VideoThread> m_VideoThreadShow;
 	std::unique_ptr<Texture> m_TextureShow;
-	std::vector<std::vector<uint8_t>> m_dataBufferListShow;
-	std::vector<uint8_t> m_dataBufferShow;
+	std::vector<VideoFrame> m_frameListShow;
 	std::mutex mutex_data_show;
-	void OnRenderDataShow(std::vector<uint8_t>&& data);
+	void OnRenderDataShow(VideoFrame&& frame);
 	void OnRenderVideoShow();
 
     void saveFrameAsJPEG(const std::vector<uint8_t>& frameData, int width, int height, const std::string& filename);
     std::unique_ptr <VideoPackage> m_VideoPackage;
-    bool isSave;
+    bool isSave = false;
 
     std::mutex dataMutex;
 
     std::string cur_picture_path;
-    bool isShowPicture;
+    bool isShowPicture = false;
     void ShowImagePopup(const char* popup_title, const std::string &path, bool* is_open);
 
     std::string cur_video_path;
-    bool isShowVideo;
+    bool isShowVideo = false;
     void ShowVideoPopup(const char* popup_title, const std::string &path, bool* is_open);
 
-	INIReader *m_config;
+	INIReader *m_config = nullptr;
     char url_str[128] = "";
 };
 

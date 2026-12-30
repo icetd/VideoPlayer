@@ -1,10 +1,11 @@
 ﻿#ifndef VIDEO_THREAD_H
 #define VIDEO_THREAD_H
 
-#include <string>
-#include <vector>
+#include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <string>
 #include "../Core/MThread.h"
 #include "VideoCapture.h"
 
@@ -14,37 +15,38 @@ public:
 	VideoThread();
 	~VideoThread();
 
-	void SetOnRenderDataCallback(std::function<void(std::vector<uint8_t>&&)> callback);
-	void SetUrl(const char* url) { m_Url = url; }
-	void SetStartStatus(bool is_start) { 
-        isStart = is_start; 
-        m_VideoCapture->setReconnect(is_start);
-    }
-    
-	bool GetStartStatus() { return isStart; }
-	bool GetCaptureStatus() { return isStartCapture; }
-    bool GetDecodeStatus() { return isDecodeSucceed; }
+	using RenderDataCallback = std::function<void(VideoFrame&&)>;
 
-	int GetWidth() { return m_Width; }
-	int GetHeight() { return m_Height; }
+	void SetOnRenderDataCallback(RenderDataCallback callback);
+	void SetUrl(const std::string &url);
+	void SetStartStatus(bool is_start);
+
+	bool GetStartStatus() const { return isStart.load(); }
+	bool GetCaptureStatus() const { return isStartCapture.load(); }
+	bool GetDecodeStatus() const { return isDecodeSucceed.load(); }
+
+	int GetWidth() const { return m_Width.load(); }
+	int GetHeight() const { return m_Height.load(); }
+
+	void StopAndJoin();
 
 protected:
 	virtual void run() override;
 
 private:
-	int m_Width;
-	int m_Height;
-	uint8_t* m_data;
-	int64_t m_pts;
+	std::atomic<int> m_Width{0};
+	std::atomic<int> m_Height{0};
 
-	std::unique_ptr <VideoCapture> m_VideoCapture;
+	std::unique_ptr<VideoCapture> m_VideoCapture;
 
-	bool isStart;
-	bool isStartCapture;
-	bool isDecodeSucceed;
+	std::atomic<bool> isStart{false};
+	std::atomic<bool> isStartCapture{false};
+	std::atomic<bool> isDecodeSucceed{false};
+
+	std::mutex m_urlMutex;
 	std::string m_Url;
 
-	std::function<void(std::vector<uint8_t>&&)> OnRenderDataCallback;
+	RenderDataCallback OnRenderDataCallback;
 	void StartPlay();
 	void StopPlay();
 };

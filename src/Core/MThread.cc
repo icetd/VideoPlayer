@@ -6,33 +6,31 @@ MThread::MThread() {}
 
 MThread::~MThread() 
 {
-	if (!this->isStoped()) {
-		this->stop();
-	}
-
-	if (this->th.joinable()) {
-		this->th.join();
-	}
+	this->stop();
 }
 
 void MThread::start()
 {
-    this->stopState = false;
-	std::thread thr(&MThread::run, this);
-	this->th = std::move(thr);
+	if (this->th.joinable()) {
+		return;
+	}
+	this->stopState = false;
+	this->th = std::thread(&MThread::run, this);
 }
 
 void MThread::stop()
 {
 	this->stopState = true;
-	if (this->th.joinable()) {
+	if (this->th.joinable() && this->th.get_id() != std::this_thread::get_id()) {
 		this->th.join();
 	}
 }
 
 void MThread::join()
 {
-	this->th.join();
+	if (this->th.joinable()) {
+		this->th.join();
+	}
 }
 
 void MThread::detach()

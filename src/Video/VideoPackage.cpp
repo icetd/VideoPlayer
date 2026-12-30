@@ -158,6 +158,11 @@ VideoPackage::~VideoPackage()
 /*@brief RGB0 to YUV420p && packet */
 void VideoPackage::saveVideo(const uint8_t* picture_buf, int in_width, int in_height)
 {
+	if (!ofmt_ctx || !video_st || !pCodecCtx || !picture || !out_picture ||
+		!sws_ctx || !picture_buf || in_width <= 0 || in_height <= 0) {
+		return;
+	}
+
 	/* 将读取到的buffer数据填充到picture结构体中 */
 	avpicture_fill((AVPicture*)picture, (const uint8_t*)picture_buf, AV_PIX_FMT_RGB0, in_width, in_height);
 
@@ -188,32 +193,38 @@ void VideoPackage::saveVideo(const uint8_t* picture_buf, int in_width, int in_he
 
 void VideoPackage::stop()
 {
-	int ret = flush_encoder(ofmt_ctx, 0);
-	if(ret < 0)
-	{
-		LOG(ERRO, "Flushing encoder failed.");
-		return ;
-	}
-	// Write the output file trailer
-	av_write_trailer(ofmt_ctx);
+    if (!ofmt_ctx && !picture && !out_picture && !picture_buf && !out_picture_buf &&
+        !sws_ctx && !pCodecCtx) {
+        return;
+    }
 
+    if (ofmt_ctx) {
+        if (video_st && pCodecCtx) {
+            int ret = flush_encoder(ofmt_ctx, 0);
+            if (ret < 0) {
+                LOG(ERRO, "Flushing encoder failed.");
+            } else {
+                av_write_trailer(ofmt_ctx);
+            }
+        }
+    }
 
-    // 关闭并释放文件输出上下文
+    // 先关闭编码器，再释放输出上下文
+    if (pCodecCtx) {
+        avcodec_close(pCodecCtx);
+        pCodecCtx = nullptr;
+    }
+    pCodec = nullptr;
+
     if (ofmt_ctx) {
         if (ofmt_ctx->pb) {
             avio_close(ofmt_ctx->pb);
+            ofmt_ctx->pb = nullptr;
         }
         avformat_free_context(ofmt_ctx);
         ofmt_ctx = nullptr;
     }
-
-    // 释放编码器和视频流
-    if (video_st) {
-        if (video_st->codec) {
-            avcodec_close(video_st->codec);
-        }
-        video_st = nullptr;
-    }
+    video_st = nullptr;
 
     // 释放帧和缓冲区
     if (picture) {

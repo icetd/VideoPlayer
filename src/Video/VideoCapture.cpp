@@ -1,5 +1,10 @@
 ﻿#include "VideoCapture.h"
 #include "../Core/log.h"
+
+#include <algorithm>
+#include <chrono>
+#include <limits>
+#include <mutex>
 #include <thread>
 
 VideoCapture::VideoCapture()
@@ -8,159 +13,269 @@ VideoCapture::VideoCapture()
 
 VideoCapture::~VideoCapture()
 {
+    close();
+}
+
+int VideoCapture::InterruptCB(void *ctx)
+{
+    if (!ctx)
+        return 0;
+    return static_cast<std::atomic<int> *>(ctx)->load();
+}
+
+void VideoCapture::RequestInterrupt()
+{
+    m_stopRequested.store(true);
+    is_enable_reconnect.store(false);
+    m_interruptFlag.store(1);
 }
 
 void VideoCapture::init()
 {
+    static std::once_flag ffmpegInitOnce;
+    std::call_once(ffmpegInitOnce, []() {
+        avdevice_register_all();
+        avformat_network_init();
+        av_log_set_level(AV_LOG_FATAL);
+    });
+
+    if (av_format_ctx || av_codec_ctx || av_frame || av_packet || sws_scaler_ctx)
+        close();
+
     is_connected = false;
     reconnect_attempts = 0;
     max_reconnect_attempts = 3;
     reconnect_interval = 1000;
-    reconnecting = false;
     video_stream_index = -1;
-    av_format_ctx = nullptr;
-    av_codec_ctx = nullptr;
-    av_frame = nullptr;
-    av_packet = nullptr;
-    sws_scaler_ctx = nullptr;
-    avdevice_register_all();
-    avformat_network_init();
-    av_log_set_level(AV_LOG_FATAL);
+    width = 0;
+    height = 0;
+    fps = 0;
+    input_type.clear();
+    sws_width = 0;
+    sws_height = 0;
+    sws_pix_fmt = AV_PIX_FMT_NONE;
+    m_interruptFlag.store(0);
+    m_stopRequested.store(false);
+    is_enable_reconnect.store(false);
     LOG(INFO, "libCapture init success.");
 }
 
 bool VideoCapture::open(const char *url)
 {
-    re_url = url;
+    if (!url || !*url) {
+        LOG(ERRO, "Couldn't open empty video url");
+        return false;
+    }
+    if (m_stopRequested.load()) {
+        LOG(INFO, "Open cancelled by stop request");
+        return false;
+    }
+
+    const std::string urlCopy(url);
+    re_url = urlCopy;
+
+    if (av_format_ctx || av_codec_ctx || av_frame || av_packet || sws_scaler_ctx)
+        close();
+
+    m_interruptFlag.store(0);
+    is_connected = false;
+
     av_format_ctx = avformat_alloc_context();
     if (!av_format_ctx) {
         LOG(ERRO, "Couldn't create AVFormatContext");
         return false;
     }
 
-    /* options rtsp*/
+    av_format_ctx->interrupt_callback.callback = InterruptCB;
+    av_format_ctx->interrupt_callback.opaque = &m_interruptFlag;
+
+    /* options rtsp */
     AVDictionary *opts = nullptr;
     av_dict_set(&opts, "rtsp_transport", "tcp", 0);
     av_dict_set(&opts, "buffer_size", "1024000", 0);
     av_dict_set(&opts, "stimeout", "1000000", 0);
     av_dict_set(&opts, "max_delay", "1000000", 0);
+    av_dict_set(&opts, "analyzeduration", "2000000", 0);
+    av_dict_set(&opts, "probesize", "1000000", 0);
 
-    if (avformat_open_input(&av_format_ctx, url, NULL, &opts) != 0) {
-        LOG(ERRO, "Could't open video url %s", url);
-        return false;
+    const int openRet = avformat_open_input(&av_format_ctx, urlCopy.c_str(), nullptr, &opts);
+    av_dict_free(&opts);
+    if (openRet < 0) {
+        LOG(ERRO, "Couldn't open video url %s (err=%d)", urlCopy.c_str(), openRet);
+        goto cleanup;
     }
-    avformat_find_stream_info(av_format_ctx, NULL);
-    int totalMs = av_format_ctx->duration / (AV_TIME_BASE / 1000);
-    LOG(INFO, "total time : %dms", totalMs);
 
-    input_type = av_format_ctx->iformat->name;
+    if (avformat_find_stream_info(av_format_ctx, nullptr) < 0) {
+        LOG(ERRO, "Couldn't find stream info from url %s", urlCopy.c_str());
+        goto cleanup;
+    }
+
+    if (av_format_ctx->duration != AV_NOPTS_VALUE) {
+        const int totalMs = static_cast<int>(av_format_ctx->duration / (AV_TIME_BASE / 1000));
+        LOG(INFO, "total time : %dms", totalMs);
+    }
+
+    input_type = av_format_ctx->iformat && av_format_ctx->iformat->name
+                     ? av_format_ctx->iformat->name
+                     : "";
     LOG(INFO, "input type : %s", input_type.c_str());
+    av_dump_format(av_format_ctx, 0, re_url.c_str(), 0);
 
-    /** @brief echo format info */
-    av_dump_format(av_format_ctx, NULL, NULL, false);
+    AVCodecParameters *av_codec_params = nullptr;
+    const AVCodec *av_codec = nullptr;
+    AVStream *av_stream = nullptr;
 
-    AVCodecParameters *av_codec_params;
-    AVCodec *av_codec;
-    AVStream *av_stream;
-
-    for (uint32_t i = 0; i < av_format_ctx->nb_streams; ++i) {
-        av_stream = av_format_ctx->streams[i];
-        av_codec_params = av_format_ctx->streams[i]->codecpar;
-        av_codec = avcodec_find_decoder(av_codec_params->codec_id);
-        // av_codec = avcodec_find_decoder_by_name("h264_cuvid");
-        if (!av_codec)
+    for (unsigned int i = 0; i < av_format_ctx->nb_streams; ++i) {
+        AVStream *stream = av_format_ctx->streams[i];
+        if (!stream || !stream->codecpar)
+            continue;
+        if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
             continue;
 
-        if (av_codec_params->codec_type == AVMEDIA_TYPE_VIDEO) {
-            video_stream_index = i;
-            width = av_codec_params->width;
-            height = av_codec_params->height;
-            if (av_stream->avg_frame_rate.den > 0) {
-                fps = av_stream->avg_frame_rate.num / av_stream->avg_frame_rate.den;
-            } else {
-                if (av_stream->r_frame_rate.den > 0) {
-                    fps = av_stream->r_frame_rate.num / av_stream->r_frame_rate.den;
-                }
-            }
-            time_base = av_format_ctx->streams[i]->time_base;
-            break;
+        const AVCodec *decoder = avcodec_find_decoder(stream->codecpar->codec_id);
+        if (!decoder) {
+            LOG(WARN, "Couldn't find decoder for video stream %u", i);
+            continue;
         }
+
+        const int streamWidth = stream->codecpar->width;
+        const int streamHeight = stream->codecpar->height;
+        if (streamWidth <= 0 || streamHeight <= 0 ||
+            streamWidth > 4096 || streamHeight > 2160) {
+            LOG(ERRO, "Invalid video stream size from url %s: %dx%d",
+                urlCopy.c_str(), streamWidth, streamHeight);
+            continue;
+        }
+
+        video_stream_index = static_cast<int>(i);
+        av_codec_params = stream->codecpar;
+        av_codec = decoder;
+        av_stream = stream;
+        width = streamWidth;
+        height = streamHeight;
+        fps = 0;
+        if (av_stream->avg_frame_rate.den > 0 && av_stream->avg_frame_rate.num > 0) {
+            fps = av_stream->avg_frame_rate.num / av_stream->avg_frame_rate.den;
+        } else if (av_stream->r_frame_rate.den > 0 && av_stream->r_frame_rate.num > 0) {
+            fps = av_stream->r_frame_rate.num / av_stream->r_frame_rate.den;
+        }
+        time_base = av_stream->time_base;
+        break;
     }
 
-    if (video_stream_index == -1) {
-        LOG(ERRO, "Couldn't find valid video stream from url");
-        return false;
+    if (video_stream_index == -1 || !av_codec_params || !av_codec) {
+        LOG(ERRO, "Couldn't find valid video stream from url %s", urlCopy.c_str());
+        goto cleanup;
     }
 
-    // Set up a codec context for the decoder
     av_codec_ctx = avcodec_alloc_context3(av_codec);
     if (!av_codec_ctx) {
         LOG(ERRO, "Couldn't create AVCodecContext");
-        return false;
+        goto cleanup;
     }
 
     if (avcodec_parameters_to_context(av_codec_ctx, av_codec_params) < 0) {
         LOG(ERRO, "Couldn't initialize AVCodecContext");
-        return false;
+        goto cleanup;
     }
-    if (avcodec_open2(av_codec_ctx, av_codec, NULL) < 0) {
+    if (avcodec_open2(av_codec_ctx, av_codec, nullptr) < 0) {
         LOG(ERRO, "Couldn't open codec");
-        return false;
+        goto cleanup;
     }
 
     av_frame = av_frame_alloc();
     if (!av_frame) {
         LOG(ERRO, "Couldn't allocate AVFrame");
-        return false;
+        goto cleanup;
     }
     av_packet = av_packet_alloc();
     if (!av_packet) {
         LOG(ERRO, "Couldn't allocate AVPacket");
-        return false;
+        goto cleanup;
     }
-    LOG(INFO, "libCapture open url success.");
 
+    sws_width = 0;
+    sws_height = 0;
+    sws_pix_fmt = AV_PIX_FMT_NONE;
     is_connected = true;
+    reconnect_attempts = 0;
+    LOG(INFO, "libCapture open url success.");
     return true;
+
+cleanup:
+    if (av_packet)
+        av_packet_free(&av_packet);
+    if (av_frame)
+        av_frame_free(&av_frame);
+    if (av_codec_ctx)
+        avcodec_free_context(&av_codec_ctx);
+    if (av_format_ctx)
+        avformat_close_input(&av_format_ctx);
+    if (sws_scaler_ctx) {
+        sws_freeContext(sws_scaler_ctx);
+        sws_scaler_ctx = nullptr;
+    }
+    av_format_ctx = nullptr;
+    av_codec_ctx = nullptr;
+    av_frame = nullptr;
+    av_packet = nullptr;
+    video_stream_index = -1;
+    is_connected = false;
+    width = 0;
+    height = 0;
+    fps = 0;
+    input_type.clear();
+    sws_width = 0;
+    sws_height = 0;
+    sws_pix_fmt = AV_PIX_FMT_NONE;
+    return false;
 }
 
 bool VideoCapture::reconnect()
 {
-    if (reconnecting) {
-        LOG(INFO, "Already reconnecting...");
+    if (m_stopRequested.load() || !is_enable_reconnect.load())
         return false;
-    }
 
-    reconnecting = true;
+    const std::string url = re_url;
+    if (url.empty())
+        return false;
+
     close();
+    reconnect_attempts = 0;
 
-    while (reconnect_attempts < max_reconnect_attempts && is_enable_reconnect) {
-        LOG(INFO, "Attempting to reconnect... (%d/%d)", reconnect_attempts + 1, max_reconnect_attempts);
-        if (open(re_url)) {
-            reconnect_attempts = 0; // 重置重连次数
-            reconnecting = false;
+    while (reconnect_attempts < max_reconnect_attempts &&
+           is_enable_reconnect.load() && !m_stopRequested.load()) {
+        LOG(INFO, "Attempting to reconnect... (%d/%d)",
+            reconnect_attempts + 1, max_reconnect_attempts);
+        if (open(url.c_str())) {
+            reconnect_attempts = 0;
             LOG(INFO, "Reconnection successful.");
             return true;
         }
 
-        reconnect_attempts++;
-        std::this_thread::sleep_for(std::chrono::milliseconds(reconnect_interval)); // 线程休眠
+        ++reconnect_attempts;
+        int slept = 0;
+        while (slept < reconnect_interval &&
+               is_enable_reconnect.load() && !m_stopRequested.load()) {
+            const int step = (std::min)(100, reconnect_interval - slept);
+            std::this_thread::sleep_for(std::chrono::milliseconds(step));
+            slept += step;
+        }
     }
 
-    reconnecting = false;
     LOG(ERRO, "Failed to reconnect after %d attempts.", max_reconnect_attempts);
     return false;
 }
 
-bool VideoCapture::decode(uint8_t *frame, int64_t *pts)
+bool VideoCapture::decode(VideoFrame &frame)
 {
-    // ========== 1. Parameter validation ==========
-    if (!frame || !pts) {
-        LOG(ERRO, "decode: Invalid parameters - frame=%p, pts=%p", frame, pts);
-        return false;
-    }
+    frame.data.clear();
+    frame.width = 0;
+    frame.height = 0;
 
-    // ========== 2. State validation ==========
+    if (m_stopRequested.load())
+        return false;
+
     if (!is_connected) {
         LOG(WARN, "decode: Not connected");
         return false;
@@ -168,197 +283,200 @@ bool VideoCapture::decode(uint8_t *frame, int64_t *pts)
 
     if (!av_format_ctx || !av_codec_ctx || !av_frame || !av_packet) {
         LOG(ERRO, "decode: FFmpeg contexts not properly initialized");
-        if (is_enable_reconnect && reconnect()) {
-            return decode(frame, pts);
+        if (is_enable_reconnect.load() && !m_stopRequested.load() && reconnect()) {
+            // Continue with the reconnected contexts.
+        } else {
+            return false;
         }
-        return false;
     }
 
-    int response;
     char errStr[256] = {0};
-    is_enable_reconnect = true;
 
-    // ========== 3. Main decode loop ==========
-    while (is_connected) {
-        // ----- 3.1 Check context validity -----
-        if (!av_format_ctx || !av_packet) {
+    while (is_connected && !m_stopRequested.load()) {
+        if (!av_format_ctx || !av_packet || !av_codec_ctx || !av_frame) {
             LOG(ERRO, "decode: Context became null during loop");
-            if (is_enable_reconnect && reconnect()) {
+            if (is_enable_reconnect.load() && !m_stopRequested.load() && reconnect())
                 continue;
-            }
             return false;
         }
 
-        // ----- 3.2 Read packet from stream -----
         int ret = av_read_frame(av_format_ctx, av_packet);
 
         if (ret < 0) {
             av_packet_unref(av_packet);
-
-            if (ret== AVERROR_EOF || ret == AVERROR_EXIT) {
-                LOG(INFO, "decode: End of stream or exit signal reached (err=%d)", ret);
-                if (is_enable_reconnect && reconnect()) {
-                    continue;
-                }
+            if (m_stopRequested.load())
                 return false;
-            }
 
-            if (ret == AVERROR(EIO) || ret == AVERROR(ECONNRESET) || ret == AVERROR(ETIMEDOUT) || 
-                ret == AVERROR(ENETRESET) || ret == AVERROR(ENETUNREACH) || ret == -110) {
-                LOG(ERRO, "decode: Network error (err=%d), reconnecting...", ret);
-                if (is_enable_reconnect && reconnect()) {
+            if (ret == AVERROR_EOF || ret == AVERROR_EXIT) {
+                LOG(INFO, "decode: End of stream or exit signal reached (err=%d)", ret);
+                if (is_enable_reconnect.load() && reconnect())
                     continue;
-                }
                 return false;
             }
 
             av_strerror(ret, errStr, sizeof(errStr));
             LOG(ERRO, "decode: av_read_frame failed: %s (err=%d)", errStr, ret);
-            if (is_enable_reconnect && reconnect()) {
+            if (is_enable_reconnect.load() && reconnect())
                 continue;
-            }
             return false;
         }
 
-        // ----- 3.3 Filter non-video streams -----
         if (av_packet->stream_index != video_stream_index) {
             av_packet_unref(av_packet);
             continue;
         }
 
-        // ----- 3.4 Validate packet data -----
-        if (av_packet->data == nullptr || av_packet->size <= 0 || av_packet->size > 10 * 1024 * 1024) {
+        if (av_packet->data == nullptr || av_packet->size <= 0 ||
+            av_packet->size > 10 * 1024 * 1024) {
             LOG(WARN, "decode: Invalid packet");
             av_packet_unref(av_packet);
             continue;
         }
 
-        // ----- 3.5 Send packet to decoder -----
-        response = avcodec_send_packet(av_codec_ctx, av_packet);
+        int response = avcodec_send_packet(av_codec_ctx, av_packet);
         av_packet_unref(av_packet);
 
         if (response < 0) {
-            if (response == AVERROR(EAGAIN)) {
+            if (response == AVERROR(EAGAIN))
                 continue;
-            }
 
             av_strerror(response, errStr, sizeof(errStr));
             LOG(ERRO, "decode: Failed to send packet: %s", errStr);
 
-            if (response == AVERROR(EINVAL) || response == AVERROR(ENOMEM) || response == AVERROR_INVALIDDATA) {
+            if (response == AVERROR(EINVAL) || response == AVERROR(ENOMEM) ||
+                response == AVERROR_INVALIDDATA) {
                 avcodec_flush_buffers(av_codec_ctx);
             }
 
-            if (is_enable_reconnect && reconnect()) {
+            if (m_stopRequested.load())
+                return false;
+            if (is_enable_reconnect.load() && reconnect())
                 continue;
-            }
             return false;
         }
 
-        // ----- 3.6 Receive decoded frame -----
         response = avcodec_receive_frame(av_codec_ctx, av_frame);
 
-        if (response == AVERROR(EAGAIN)) {
+        if (response == AVERROR(EAGAIN))
             continue;
-        } else if (response == AVERROR_EOF) {
+        if (response == AVERROR_EOF) {
             LOG(INFO, "decode: Decoder EOF");
-            continue;
-        } else if (response < 0) {
+            if (is_enable_reconnect.load() && reconnect())
+                continue;
+            return false;
+        }
+        if (response < 0) {
             av_strerror(response, errStr, sizeof(errStr));
             LOG(ERRO, "decode: Failed to receive frame: %s", errStr);
-            if (is_enable_reconnect && reconnect()) {
+            if (m_stopRequested.load())
+                return false;
+            if (is_enable_reconnect.load() && reconnect())
                 continue;
-            }
             return false;
         }
 
-        // ========== 4. Successfully got a frame ==========
-        if (av_frame->format < 0 || av_frame->format >= AV_PIX_FMT_NB || av_frame->width <= 0 || av_frame->height <= 0) {
-            LOG(ERRO, "decode: Corrupted frame format(%d) or size(%dx%d) on sudden disconnect", 
-                av_frame->format, av_frame->width, av_frame->height);
+        const int format = av_frame->format;
+        const int frameWidth = av_frame->width;
+        const int frameHeight = av_frame->height;
+        if (format < 0 || format >= AV_PIX_FMT_NB ||
+            frameWidth <= 0 || frameHeight <= 0) {
+            LOG(ERRO, "decode: Corrupted frame format(%d) or size(%dx%d)",
+                format, frameWidth, frameHeight);
             av_frame_unref(av_frame);
-            continue; 
+            continue;
         }
 
-        // ----- 4.1 Validate frame data integrity -----
         if (!av_frame->data[0] || !av_frame->buf[0]) {
             LOG(ERRO, "decode: Invalid frame data");
             av_frame_unref(av_frame);
             continue;
         }
 
-        if (av_frame->linesize[0] <= 0 || av_frame->width <= 0 || av_frame->height <= 0) {
+        if (av_frame->linesize[0] <= 0) {
             LOG(ERRO, "decode: Invalid frame dimensions");
             av_frame_unref(av_frame);
             continue;
         }
 
-        if (av_frame->width > 4096 || av_frame->height > 2160) {
-            LOG(ERRO, "decode: Unreasonable resolution: %dx%d", av_frame->width, av_frame->height);
+        if (frameWidth > 4096 || frameHeight > 2160) {
+            LOG(ERRO, "decode: Unreasonable resolution: %dx%d", frameWidth, frameHeight);
             av_frame_unref(av_frame);
             continue;
         }
 
-        // ----- 4.2 Generate PTS (simple counter) -----
-        *pts = m_frame_counter++;
-
-        // ----- 4.3 Handle resolution changes -----
-        bool resolution_changed = (av_frame->width != sws_width || av_frame->height != sws_height);
-        bool pix_fmt_changed = (av_frame->format != sws_pix_fmt);
-
-        if (resolution_changed) {
+        const AVPixelFormat frameFormat = static_cast<AVPixelFormat>(format);
+        const bool resolutionChanged =
+            (frameWidth != sws_width || frameHeight != sws_height);
+        const bool pixFmtChanged = (frameFormat != sws_pix_fmt);
+        if (resolutionChanged) {
             LOG(INFO, "decode: Resolution changed: %dx%d -> %dx%d",
-                sws_width, sws_height, av_frame->width, av_frame->height);
-            width = av_frame->width;
-            height = av_frame->height;
+                sws_width, sws_height, frameWidth, frameHeight);
         }
 
-        // ----- 4.4 Initialize/rebuild SWS context -----
-        if (!sws_scaler_ctx || resolution_changed || pix_fmt_changed) {
+        if (!sws_scaler_ctx || resolutionChanged || pixFmtChanged) {
             if (sws_scaler_ctx) {
                 sws_freeContext(sws_scaler_ctx);
                 sws_scaler_ctx = nullptr;
             }
 
             sws_scaler_ctx = sws_getContext(
-                av_frame->width, av_frame->height, av_codec_ctx->pix_fmt,
-                av_frame->width, av_frame->height, AV_PIX_FMT_RGBA,
+                frameWidth, frameHeight, frameFormat,
+                frameWidth, frameHeight, AV_PIX_FMT_RGBA,
                 SWS_BILINEAR, nullptr, nullptr, nullptr);
 
             if (!sws_scaler_ctx) {
                 LOG(ERRO, "decode: Failed to create SWS context");
+                sws_width = 0;
+                sws_height = 0;
+                sws_pix_fmt = AV_PIX_FMT_NONE;
                 av_frame_unref(av_frame);
-                if (is_enable_reconnect && reconnect()) {
-                    continue;
-                }
-                return false;
+                continue;
             }
 
-            sws_width = av_frame->width;
-            sws_height = av_frame->height;
-            sws_pix_fmt = av_codec_ctx->pix_fmt;
+            sws_width = frameWidth;
+            sws_height = frameHeight;
+            sws_pix_fmt = frameFormat;
+            width = frameWidth;
+            height = frameHeight;
         }
 
-        // ----- 4.5 Perform pixel format conversion -----
-        uint8_t *dest[4] = {frame, nullptr, nullptr, nullptr};
-        int dest_linesize[4] = {av_frame->width * 4, 0, 0, 0};
+        const std::size_t pixelCount =
+            static_cast<std::size_t>(frameWidth) * static_cast<std::size_t>(frameHeight);
+        if (pixelCount == 0 ||
+            pixelCount > (std::numeric_limits<std::size_t>::max() / 4)) {
+            LOG(ERRO, "decode: Invalid frame buffer size");
+            av_frame_unref(av_frame);
+            continue;
+        }
 
-        int scale_ret = sws_scale(sws_scaler_ctx,
-                                  av_frame->data, av_frame->linesize,
-                                  0, av_frame->height,
-                                  dest, dest_linesize);
+        frame.data.resize(pixelCount * 4);
+        uint8_t *dest[4] = {frame.data.data(), nullptr, nullptr, nullptr};
+        int destLinesize[4] = {frameWidth * 4, 0, 0, 0};
 
-        if (scale_ret != av_frame->height) {
+        const int scaleRet = sws_scale(
+            sws_scaler_ctx,
+            av_frame->data, av_frame->linesize,
+            0, frameHeight,
+            dest, destLinesize);
+
+        if (scaleRet != frameHeight) {
             LOG(ERRO, "decode: sws_scale failed");
             av_frame_unref(av_frame);
             if (sws_scaler_ctx) {
                 sws_freeContext(sws_scaler_ctx);
                 sws_scaler_ctx = nullptr;
             }
+            sws_width = 0;
+            sws_height = 0;
+            sws_pix_fmt = AV_PIX_FMT_NONE;
+            frame.data.clear();
+            frame.width = 0;
+            frame.height = 0;
             continue;
         }
 
-        // ----- 4.6 Cleanup and return success -----
+        frame.width = frameWidth;
+        frame.height = frameHeight;
         av_frame_unref(av_frame);
         return true;
     }
@@ -369,20 +487,20 @@ bool VideoCapture::decode(uint8_t *frame, int64_t *pts)
 
 bool VideoCapture::close()
 {
-    if (av_packet) {
+    m_interruptFlag.store(1);
+    is_connected = false;
+
+    if (av_packet)
         av_packet_free(&av_packet);
-    }
-
-    if (av_frame) {
+    if (av_frame)
         av_frame_free(&av_frame);
-    }
-
-    if (av_codec_ctx) {
+    if (av_codec_ctx)
         avcodec_free_context(&av_codec_ctx);
-    }
-
-    if (av_format_ctx) {
+    if (av_format_ctx)
         avformat_close_input(&av_format_ctx);
+    if (sws_scaler_ctx) {
+        sws_freeContext(sws_scaler_ctx);
+        sws_scaler_ctx = nullptr;
     }
 
     av_format_ctx = nullptr;
@@ -396,9 +514,11 @@ bool VideoCapture::close()
 
     video_stream_index = -1;
     reconnect_attempts = 0;
-    m_frame_counter = 0;
+    width = 0;
+    height = 0;
+    fps = 0;
+    input_type.clear();
 
     LOG(INFO, "VideoCapture closed successfully");
-
     return true;
 }

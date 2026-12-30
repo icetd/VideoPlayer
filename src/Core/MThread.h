@@ -24,7 +24,7 @@ public:
 	virtual void run() = 0;
 
 private:
-	std::atomic<bool> stopState;
+	std::atomic<bool> stopState{false};
 	std::thread th;
 };
 
